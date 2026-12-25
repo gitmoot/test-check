@@ -2,15 +2,23 @@ package secret
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf16"
 )
 
 var (
 	assignmentWord = regexp.MustCompile(`(?s)^-{0,2}([A-Za-z_][A-Za-z0-9_-]*)=(.+)$`)
 	headerName     = regexp.MustCompile(`(?i)^(?:Authorization|Cookie)$`)
+	scheme         = regexp.MustCompile(`(?i)^(?:Bearer|Basic|Digest|Negotiate)$`)
+	// The start of a build target, //pkg/auth:auth_test or @repo//auth:auth_test.
+	buildPackage = regexp.MustCompile(`^[^/:?&]*//[^:?&]*$`)
 )
+
+// maxDepth is how many commands inside commands are read.
+const maxDepth = 3
 
 // inCommand returns the secrets written in a shell command. A word with spaces
 // in it may itself be a command, as after sh -c, and is read the same way.
@@ -32,7 +40,7 @@ func hideEscaped(command string) string {
 	words := shellWords(command)
 	for i := len(words) - 1; i >= 0; i-- {
 		w := words[i]
-		values := w.secrets(3)
+		values := w.secrets(maxDepth)
 		sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 		text := w.written
 		for _, value := range values {
@@ -51,14 +59,27 @@ func hideEscaped(command string) string {
 	return command
 }
 
-// escaped matches value with shell quotes and backslashes anywhere in it.
+// escaped matches value as a command may spell it: with shell quotes and
+// backslashes anywhere in it, percent-encoded or with JSON escapes.
 func escaped(value string) *regexp.Regexp {
 	var b strings.Builder
 	for i, r := range value {
 		if i > 0 {
 			b.WriteString(`["'\\]*`)
 		}
-		b.WriteString(regexp.QuoteMeta(string(r)))
+		fmt.Fprintf(&b, `(?:%s|(?i:`, regexp.QuoteMeta(string(r)))
+		for _, c := range []byte(string(r)) {
+			fmt.Fprintf(&b, `%%%02x`, c)
+		}
+		b.WriteByte('|')
+		for _, unit := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, `\\+u%04x`, unit)
+		}
+		b.WriteString(`)`)
+		if at := strings.IndexRune("\n\r\t\b\f", r); at >= 0 {
+			b.WriteString(`|\\+` + "nrtbf"[at:at+1])
+		}
+		b.WriteString(`)`)
 	}
 	return regexp.MustCompile(b.String())
 }
@@ -70,6 +91,9 @@ func ends(value string, expands bool) (values []string) {
 	last := value[strings.LastIndexAny(value, " \t\n")+1:]
 	if expands && (shellLookup.MatchString(value) || shellLookup.MatchString(last)) {
 		return nil
+	}
+	if scheme.MatchString(value) {
+		return nil // the word after it is the secret
 	}
 	values = append(values, value, last)
 	for _, value := range []string{value, last} {
@@ -83,22 +107,33 @@ func ends(value string, expands bool) (values []string) {
 // inText returns what follows a secret name in command as it is written,
 // without reading it as shell words: x=1,KEY='a b' has a quote inside a word.
 func inText(command string) (values []string) {
-	var name string
-	accept := func(label string, _ bool) bool {
-		name = label
-		return isSecretName(label) || isCredentialField(label, false)
-	}
-	eachAssignment(command, true, accept, func(start, end int) {
-		// //auth:auth_test is a build target.
-		if command[start-1] == ':' {
-			at := start - 1 - len(name)
-			if at > 0 && command[at-1] == '/' || !isHeaderName(name, false) {
-				return
-			}
+	for _, m := range label.FindAllStringSubmatchIndex(command, -1) {
+		if v := labelValue.FindStringSubmatch(command[m[1]:]); v != nil && namesSecret(command, m) {
+			values = append(values, ends(v[1]+v[2]+v[3], true)...)
 		}
-		values = append(values, ends(command[start:end], true)...)
-	})
+	}
 	return values
+}
+
+// namesSecret decides whether the label at m, a match in a command, is the name
+// of a secret that has a value.
+func namesSecret(text string, m []int) bool {
+	name := strings.Trim(text[m[2]:m[3]], "-")
+	spaced := m[8] < m[9]
+	secret := isSecretName(name) || isCredentialField(name, false)
+	switch {
+	case text[m[6]:m[7]] == "=":
+		// "NAME= word" gives NAME an empty value, "--name= word" does not.
+		empty := spaced && m[4] == m[5] && name == text[m[2]:m[3]] && !strings.Contains(name, "-") &&
+			(m[2] == 0 || strings.IndexByte(" \t\n\"';|&(", text[m[2]-1]) >= 0)
+		return secret && !empty
+	case strings.ContainsAny(text[m[3]:m[4]], `"'`):
+		return secret
+	case strings.HasPrefix(text[m[1]:], ":"):
+		return false // TestToken::test_x
+	}
+	word := text[strings.LastIndexAny(text[:m[2]], " \t\n\"'=(")+1 : m[2]]
+	return !buildPackage.MatchString(word) && isHeaderName(name, spaced)
 }
 
 // assigns reports NAME='a b', where the quotes hold one secret value. In
@@ -119,23 +154,14 @@ func (w word) secrets(depth int) (values []string) {
 		add(value)
 	}
 	for _, m := range label.FindAllStringSubmatchIndex(w.value, -1) {
-		name, rest := strings.Trim(w.value[m[2]:m[3]], "-"), w.value[m[1]:]
-		if w.value[m[6]:m[7]] == "=" {
-			// "NAME= word" gives NAME an empty value.
-			if m[4] == m[5] && m[8] < m[9] || !isSecretName(name) && !isCredentialField(name, false) {
-				continue
-			}
-		} else if quoted := strings.ContainsAny(w.value[m[3]:m[4]], "\"'"); !quoted {
-			// //my_auth:auth_test is a build target.
-			if m[2] > 0 && w.value[m[2]-1] == '/' || !isHeaderName(name, m[8] < m[9]) {
-				continue
-			}
-			if m[8] < m[9] && !strings.HasPrefix(rest, `"`) && !strings.HasPrefix(rest, "'") {
-				// Authorization: Basic x
-				add(rest)
-				continue
-			}
-		} else if !isSecretName(name) && !isCredentialField(name, false) {
+		if !namesSecret(w.value, m) {
+			continue
+		}
+		rest := w.value[m[1]:]
+		header := w.value[m[6]:m[7]] == ":" && m[8] < m[9] && !strings.ContainsAny(w.value[m[3]:m[4]], "\"'")
+		if header && !strings.HasPrefix(rest, `"`) && !strings.HasPrefix(rest, "'") {
+			// Authorization: Basic x
+			add(rest)
 			continue
 		}
 		if quoted := labelValue.FindStringSubmatch(rest); quoted != nil && quoted[1]+quoted[2] != "" {

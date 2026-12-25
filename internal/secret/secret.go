@@ -43,7 +43,7 @@ func Split(environ, keep []string, command string) Session {
 		kept[name] = true
 	}
 	var s Session
-	values := inCommand(command, 3)
+	values := inCommand(command, maxDepth)
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
 		found := credentials(value)
@@ -120,7 +120,8 @@ func isSecretLabel(name string, colon bool) bool {
 }
 
 var (
-	nextName    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*=`)
+	// An "=" at the end of a word is base64 padding.
+	nextName    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*=[^=\s;]`)
 	label       = regexp.MustCompile(`([A-Za-z0-9_-]+)\\*["']?([ \t]*)([=:])([ \t]*)`)
 	labelValue  = regexp.MustCompile(`^(?:\\*"([^"\n]*?)\\*"|\\*'([^'\n]*?)\\*'|([^\s"',;=:][^\s"',;]*))`)
 	shellLookup = regexp.MustCompile(`^\$(?:\w|\{|\()`)
@@ -248,7 +249,9 @@ func (m Mask) Text(text string) string { return m.text(text, false) }
 
 // Command is Text for a shell command, where "API_KEY= pytest" runs pytest.
 func (m Mask) Command(command string) string {
-	return m.text(newMask(inText(command)).replace(hideEscaped(command)), true)
+	// Known values first: what is read from the command may be only part of one.
+	command = hideEscaped(m.replace(command))
+	return m.text(newMask(inText(command)).replace(command), true)
 }
 
 func (m Mask) replace(text string) string {

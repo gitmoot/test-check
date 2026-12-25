@@ -235,6 +235,9 @@ func TestSecretNamesAreFoundInsideCommandWords(t *testing.T) {
 		`docker run --env=API_KEY=foobar99 x`,
 		`dotnet test -p:ApiToken='foobar99',x=1`,
 		`curl -H "Key: foobar99"`,
+		`tool "--password= foobar99"`,
+		`SqlPackage /TargetPassword:foobar99`,
+		`tool /password:foobar99 /api-key:foobar99`,
 		`curl -d '{"key": "foobar99"}'`,
 		`curl --data='{"token":"foobar99"}'`,
 		`curl -d '{"token":"foobar99","n":'$N'}'`,
@@ -252,10 +255,12 @@ func TestSecretNamesAreFoundInsideCommandWords(t *testing.T) {
 
 func TestEscapedSecretsAreHiddenInTheCommand(t *testing.T) {
 	for command, want := range map[string]string{
-		`curl -H "X-Api-Key: foo\$bar99" u`:     `curl -H "X-Api-Key: ***" u`,
-		`curl -H 'X-Api-Key: it'\''s-foobar99'`: `curl -H 'X-Api-Key: ***'`,
-		`curl -d "{\"token\":\"foo\$bar99\"}"`:  `curl -d "{\"token\":\"***\"}"`,
-		`env "api_token=foo\$bar99" sh x.sh`:    `env "api_token=***" sh x.sh`,
+		`curl -H "X-Api-Key: foo\$bar99" u`:                                      `curl -H "X-Api-Key: ***" u`,
+		`curl -H 'X-Api-Key: it'\''s-foobar99'`:                                  `curl -H 'X-Api-Key: ***'`,
+		`curl -d "{\"token\":\"foo\$bar99\"}"`:                                   `curl -d "{\"token\":\"***\"}"`,
+		"curl -d '{\"token\":\"a\\u0041bcdefg\",\"x\":\"shown\"}'":               "curl -d '{\"token\":\"***\",\"x\":\"shown\"}'",
+		`sh -c "DATABASE_URL=postgres://u:p%40ssword99@h/db sh v_test.sh shown"`: `sh -c "DATABASE_URL=postgres://u:***@h/db sh v_test.sh shown"`,
+		`env "api_token=foo\$bar99" sh x.sh`:                                     `env "api_token=***" sh x.sh`,
 	} {
 		if got := Split(nil, nil, command).Mask.Command(command); got != want {
 			t.Errorf("command = %s, want %s", got, want)
@@ -267,6 +272,9 @@ func TestOrdinaryCommandsStayReadable(t *testing.T) {
 	for _, command := range []string{
 		`bazel test //auth:auth_test`,
 		`bazel test //my_auth:auth_test`,
+		`bazel test @repo//pkg/my_auth:auth_test`,
+		`pytest tests/test_auth.py::TestToken::test_visible`,
+		`cargo test reset_token::tests::visible`,
 		`curl -H "Authorization: Bearer $TOKEN" u`,
 		`curl "http://localhost/?token=$TOKEN"`,
 		`go test -run 'TestToken/a:b' ./...`,
@@ -297,5 +305,26 @@ func TestLoginsWithSeveralHostsAreRemoved(t *testing.T) {
 		if len(s.Env) != 0 || strings.Contains(s.Mask.Text("hunter2222"), "hunter") {
 			t.Errorf("%s: login passed on: %v", hosts, s.Env)
 		}
+	}
+}
+
+func TestKnownValueIsHiddenWholeInTheCommand(t *testing.T) {
+	for value, command := range map[string]string{
+		"ab12cd;ef34gh": `echo "KEY=ab12cd;ef34gh"`,
+		"ab12cd ef34gh": `echo 'token=ab12cd ef34gh'`,
+	} {
+		if got := Split([]string{"PW_KEY=" + value}, nil, command).Mask.Command(command); strings.Contains(got, "34gh") {
+			t.Errorf("command shows part of the secret: %s", got)
+		}
+	}
+}
+
+func TestBase64PaddingIsNotTheNextName(t *testing.T) {
+	const value = "c2VjcmV0dmFsdWU"
+	if got := (Mask{}).Text("API_KEY= " + value + "=\n"); strings.Contains(got, value) {
+		t.Errorf("output shows the secret: %s", got)
+	}
+	if s := Split([]string{"DSN=Password= " + value + "=;x=1"}, nil, ""); len(s.Env) != 0 {
+		t.Errorf("secret passed on: %v", s.Env)
 	}
 }
