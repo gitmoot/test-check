@@ -56,10 +56,11 @@ func run(args []string, stdout, stderr io.Writer) int {
       a pull request's current head
   test-check --repo OWNER/REPO --compare BASE...HEAD [--title TEXT] [--json]
       the change between two commits
-  test-check prove --test CMD [--each A,B] [--dir DIR] [--base REF] [--timeout DUR] [--json]
+  test-check prove --test CMD [--each A,B] [--env A,B] [--dir DIR] [--base REF] [--timeout DUR] [--json]
       run CMD on the new code (must pass), then with every non-test change
       reverted (must fail); files are restored afterwards. With {name} in
-      CMD, every added or edited test must go red on its own
+      CMD, every added or edited test must go red on its own. Variables
+      that look like secrets are not passed to CMD unless named in --env
   test-check prove --pieces --test CMD [--max-pieces N] [--dir DIR] [--base REF] [--json]
       undo each changed piece of code on its own; CMD must fail every time
   test-check prove --list-tests [--dir DIR] [--base REF]

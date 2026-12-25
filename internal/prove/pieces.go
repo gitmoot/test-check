@@ -234,8 +234,8 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 		report.Outcome = OutcomeNoCodeChanged
 		return report, nil
 	}
-	newOut, newErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-	report.NewOutput = tail(newOut)
+	newOut, newErr := runTest(ctx, r.root, opts.Test, opts)
+	report.NewOutput = tail(opts.mask.Text(newOut))
 	if interruptedRun(newErr) {
 		report.Reason = "new_run_interrupted"
 		return report, newErr
@@ -256,8 +256,8 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 			}
 			return report, fmt.Errorf("undo piece %s:%d failed (files restored): %w", pc.file, pc.line, err)
 		}
-		out, testErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-		res.OldOutput = tail(out)
+		out, testErr := runTest(ctx, r.root, opts.Test, opts)
+		res.OldOutput = tail(opts.mask.Text(out))
 		if interruptedRun(testErr) {
 			res.Outcome, res.Reason = OutcomeInconclusive, "old_run_interrupted"
 		}

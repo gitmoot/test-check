@@ -174,6 +174,55 @@ func TestAdviceReceiptPreservesOptionsWithoutPromptTitle(t *testing.T) {
 	}
 }
 
+func TestProofKeepsSessionSecretsAwayFromTestsAndReceipts(t *testing.T) {
+	const removed, kept, inline = "removed-value-81", "kept-value-82", "inline-value-83"
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("DEMO_API_KEY", removed)
+	t.Setenv("DEMO_PASSWORD", kept)
+	dir := receiptFixture(t)
+	// The command also learns the removed value another way, as a test that
+	// loads its own settings does.
+	settings := t.TempDir()
+	proofWrite(t, settings, "settings.txt", removed+"\n")
+	command := `echo "key=[$DEMO_API_KEY] pass=[$DEMO_PASSWORD]"; cat ` + settings + `/settings.txt; OTHER_TOKEN=` + inline + ` sh value_test.sh`
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"prove", "--dir", dir, "--base", "main", "--json", "--env", "DEMO_PASSWORD", "--test", command}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit=%d: %s %s", code, stdout.String(), stderr.String())
+	}
+	var response struct {
+		Receipt   string
+		OldOutput string   `json:"old_output"`
+		HiddenEnv []string `json:"hidden_env"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if want := "key=[] pass=[***]\n***\n"; response.OldOutput != want {
+		t.Errorf("old output = %q, want %q", response.OldOutput, want)
+	}
+	if hidden := strings.Join(response.HiddenEnv, ","); !strings.Contains(hidden, "DEMO_API_KEY") || strings.Contains(hidden, "DEMO_PASSWORD") {
+		t.Errorf("hidden_env = %q", hidden)
+	}
+	seen := stdout.String() + stderr.String()
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(response.Receipt), "*"))
+	if err != nil || len(files) < 2 {
+		t.Fatalf("receipt files = %q, %v", files, err)
+	}
+	for _, file := range files {
+		content, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen += string(content)
+	}
+	for _, value := range []string{removed, kept, inline} {
+		if strings.Contains(seen, value) {
+			t.Errorf("%s was printed or saved", value)
+		}
+	}
+}
+
 func receiptFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

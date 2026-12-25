@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/test-check/internal/check"
+	"github.com/gitmoot/test-check/internal/secret"
 	"github.com/gitmoot/test-check/internal/source"
 )
 
@@ -52,6 +53,9 @@ type Report struct {
 	Head            string `json:"head,omitempty"`
 	WorktreeDigest  string `json:"worktree_digest,omitempty"`
 	SnapshotWarning string `json:"snapshot_warning,omitempty"`
+	// HiddenEnv names the variables the tests did not get because they look
+	// like secrets.
+	HiddenEnv []string `json:"hidden_env,omitempty"`
 	// BuildErrorSuspected: the old-code run failed with what looks like a
 	// compile or import error, not a failing assertion. A test of a brand-new
 	// API always does this; it proves nothing about a regression.
@@ -91,6 +95,11 @@ type Options struct {
 	// it at once; every piece must turn the test command red.
 	Pieces    bool
 	MaxPieces int
+	// KeepEnv names variables the tests get although they look like secrets.
+	KeepEnv []string
+
+	env  []string
+	mask secret.Mask
 }
 
 var testSupport = regexp.MustCompile(`(^|/)(testdata|fixtures?|__snapshots__|__fixtures__)/`)
@@ -155,6 +164,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		return Report{}, err
 	}
 	report := Report{Base: mergeBase}
+	opts.env, report.HiddenEnv, opts.mask = secret.Split(os.Environ(), opts.KeepEnv)
 	report.Head, report.WorktreeDigest, err = snapshotDigest(ctx, r, mergeBase, changed)
 	if err != nil {
 		report.SnapshotWarning = "working-tree snapshot unavailable: " + err.Error()
@@ -197,8 +207,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 }
 
 func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, report Report) (Report, error) {
-	newOut, newErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-	report.NewOutput = tail(newOut)
+	newOut, newErr := runTest(ctx, r.root, opts.Test, opts)
+	report.NewOutput = tail(opts.mask.Text(newOut))
 	if newErr != nil {
 		if interruptedRun(newErr) {
 			report.Reason = "new_run_interrupted"
@@ -210,8 +220,8 @@ func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, repor
 	var oldOut string
 	var oldErr error
 	if err := onBase(ctx, r, mergeBase, report.RevertedFiles, func() {
-		oldOut, oldErr = runTest(ctx, r.root, opts.Test, opts.Timeout)
-		report.OldOutput = tail(oldOut)
+		oldOut, oldErr = runTest(ctx, r.root, opts.Test, opts)
+		report.OldOutput = tail(opts.mask.Text(oldOut))
 	}); err != nil {
 		return report, err
 	}
@@ -235,8 +245,8 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 	var candidates []int
 	for i, name := range names {
 		results[i].Name = name
-		out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts.Timeout)
-		results[i].NewOutput = tail(out)
+		out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts)
+		results[i].NewOutput = tail(opts.mask.Text(out))
 		if interruptedRun(err) {
 			results[i].Outcome, results[i].Reason = OutcomeInconclusive, "new_run_interrupted"
 			return report, err
@@ -257,8 +267,8 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 				if ctx.Err() != nil {
 					return
 				}
-				out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, names[i]), opts.Timeout)
-				results[i].OldOutput = tail(out)
+				out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, names[i]), opts)
+				results[i].OldOutput = tail(opts.mask.Text(out))
 				if interruptedRun(err) {
 					results[i].Outcome, results[i].Reason = OutcomeInconclusive, "old_run_interrupted"
 					interrupted = err
@@ -611,8 +621,10 @@ func writeSynced(path string, content []byte) error {
 }
 
 // runTest runs the command in its own process group, so a timeout or cancel
-// stops everything it started, and returns combined output.
-func runTest(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
+// stops everything it started, and returns combined output. The output is not
+// masked: it decides the outcome first, and a hidden word could change that.
+func runTest(ctx context.Context, root, command string, opts Options) (string, error) {
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
@@ -620,6 +632,7 @@ func runTest(ctx context.Context, root, command string, timeout time.Duration) (
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "sh", "-c", command)
 	cmd.Dir = root
+	cmd.Env = opts.env
 	setProcessGroup(cmd)
 	// A grandchild holding the output pipe must not block the return.
 	cmd.WaitDelay = 5 * time.Second
