@@ -213,3 +213,89 @@ func TestTextNeverLeavesAKnownValueSeeded(t *testing.T) {
 		}
 	}
 }
+
+// Names are found anywhere in a word, and the value is hidden both in the
+// command and where a test prints it alone.
+func TestSecretNamesAreFoundInsideCommandWords(t *testing.T) {
+	const value = "foobar99"
+	for _, command := range []string{
+		`mvn -Dsonar.token=foobar99 test`,
+		`mvn -Dspring.datasource.password=foobar99 test`,
+		`curl 'http://localhost/api?token=foobar99'`,
+		`curl 'http://localhost/api?token=foobar99&page=2'`,
+		`curl -d 'user=me&password=foobar99'`,
+		`curl --header='X-Api-Key: foobar99'`,
+		`curl -H'X-Api-Key: foobar99'`,
+		`curl -H 'token: foobar99'`,
+		`curl -H 'apikey: foobar99'`,
+		`curl -H 'Cookie: foobar99'`,
+		`helm --set auth.token=foobar99,x=1`,
+		`npm --//registry.npmjs.org/:_authToken=foobar99`,
+		`dotnet test -p:ApiToken=foobar99`,
+		`docker run --env=API_KEY=foobar99 x`,
+		`dotnet test -p:ApiToken='foobar99',x=1`,
+		`curl -H "Key: foobar99"`,
+		`curl -d '{"key": "foobar99"}'`,
+		`curl --data='{"token":"foobar99"}'`,
+		`curl -d '{"token":"foobar99","n":'$N'}'`,
+		`sh -c "curl -H 'token: foobar99'"`,
+	} {
+		mask := Split(nil, nil, command).Mask
+		if got := mask.Command(command); strings.Contains(got, value) {
+			t.Errorf("command shows the secret: %s", got)
+		}
+		if got := mask.Text("got " + value); strings.Contains(got, value) {
+			t.Errorf("%s: output shows the secret: %s", command, got)
+		}
+	}
+}
+
+func TestEscapedSecretsAreHiddenInTheCommand(t *testing.T) {
+	for command, want := range map[string]string{
+		`curl -H "X-Api-Key: foo\$bar99" u`:     `curl -H "X-Api-Key: ***" u`,
+		`curl -H 'X-Api-Key: it'\''s-foobar99'`: `curl -H 'X-Api-Key: ***'`,
+		`curl -d "{\"token\":\"foo\$bar99\"}"`:  `curl -d "{\"token\":\"***\"}"`,
+		`env "api_token=foo\$bar99" sh x.sh`:    `env "api_token=***" sh x.sh`,
+	} {
+		if got := Split(nil, nil, command).Mask.Command(command); got != want {
+			t.Errorf("command = %s, want %s", got, want)
+		}
+	}
+}
+
+func TestOrdinaryCommandsStayReadable(t *testing.T) {
+	for _, command := range []string{
+		`bazel test //auth:auth_test`,
+		`bazel test //my_auth:auth_test`,
+		`curl -H "Authorization: Bearer $TOKEN" u`,
+		`curl "http://localhost/?token=$TOKEN"`,
+		`go test -run 'TestToken/a:b' ./...`,
+		`API_KEY= pytest tests/test_auth.py`,
+	} {
+		if got := Split(nil, nil, command).Mask.Command(command); got != command {
+			t.Errorf("command = %s, want %s", got, command)
+		}
+	}
+}
+
+func TestOneWordNamesInOutput(t *testing.T) {
+	for _, text := range []string{"COOKIE=opaque-1", "AUTH=opaque-1", "KEY=opaque-1", "CREDENTIALS=opaque-1", "test_password=opaque-1"} {
+		if got := (Mask{}).Text(text); strings.Contains(got, "opaque-1") {
+			t.Errorf("output shows the secret: %s", got)
+		}
+	}
+	for _, text := range []string{"PASS=5", "PASS: a", "test_password: ok-passed"} {
+		if got := (Mask{}).Text(text); got != text {
+			t.Errorf("Text(%q) = %q", text, got)
+		}
+	}
+}
+
+func TestLoginsWithSeveralHostsAreRemoved(t *testing.T) {
+	for _, hosts := range []string{"h1,h2:3306/db", "h1,h2/db", "h1:1,h2:2", "[fe80::1%25eth0]:5432"} {
+		s := Split([]string{"DSN=user:hunter2222@" + hosts}, nil, "")
+		if len(s.Env) != 0 || strings.Contains(s.Mask.Text("hunter2222"), "hunter") {
+			t.Errorf("%s: login passed on: %v", hosts, s.Env)
+		}
+	}
+}

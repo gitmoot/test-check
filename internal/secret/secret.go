@@ -47,7 +47,7 @@ func Split(environ, keep []string, command string) Session {
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
 		found := credentials(value)
-		eachAssignment(value, false, func(name string, _ bool) bool { return isCredentialField(name) }, func(start, end int) {
+		eachAssignment(value, false, isCredentialField, func(start, end int) {
 			found = append(found, value[start:end])
 		})
 		if value != "" && isSecretName(name) {
@@ -80,8 +80,6 @@ var (
 
 const plainWords = `SSHPASS|.*(?:PASSWORD|PASSWD|PASSPHRASE|SECRETS?|TOKEN|APIKEY|ACCESSKEY|PRIVATEKEY)`
 
-var ()
-
 // isSecretName is the one decision which variable holds a secret. It looks at
 // whole words: MAX_TOKENS, KEYCLOAK_REALM and COMPASS_MODE are settings.
 func isSecretName(name string) bool {
@@ -101,15 +99,15 @@ func isSecretName(name string) bool {
 }
 
 // isCredentialField leaves out names of tests, as in "test_password: ok".
-func isCredentialField(name string) bool {
-	return credentialField.MatchString(name) && !strings.HasPrefix(name, "test_")
+func isCredentialField(name string, colon bool) bool {
+	return credentialField.MatchString(name) && !(colon && strings.HasPrefix(name, "test_"))
 }
 
 // isSecretLabel decides for NAME=value or NAME: value in running text, where
 // only names written like a variable count: test runners print "PASS:" or
 // "PASS=5", and failures print "got key: b".
 func isSecretLabel(name string, colon bool) bool {
-	if isCredentialField(name) {
+	if isCredentialField(name, colon) {
 		return true
 	}
 	if name != strings.ToUpper(name) {
@@ -118,7 +116,7 @@ func isSecretLabel(name string, colon bool) bool {
 	if strings.ContainsAny(name, "_-") {
 		return isSecretName(name)
 	}
-	return !colon && plainSecret.MatchString(name)
+	return !colon && name != "PASS" && secretWord.MatchString(name)
 }
 
 var (
@@ -169,12 +167,14 @@ var (
 	driverPassword = regexp.MustCompile(`([A-Za-z0-9_.%-]+:)([^\s/"']+)@(?:tcp|unix)\(`)
 	// Other drivers, only as a whole value and with a port or database after
 	// the hosts: npm:lodash@4.17.21 and mailto:a@example.org are no logins.
-	plainPassword = regexp.MustCompile(`^[^\s:/@]+:([^\s/]\S*)@(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9_.-]+)(?:/|:[0-9]{1,5}(?:[/?,]|$))`)
+	plainPassword = regexp.MustCompile(`^[^\s:/@]+:([^\s/]\S*)@` + plainHost + `(?:,` + plainHost + `)*(?:/|:[0-9]{1,5}(?:[/?]|$))`)
 
 	privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
 	bearer     = regexp.MustCompile(`(?i)\b(bearer\s+|authorization\\*["']?\s*[:=]\s*\\*["']?(?:basic\s+)?)[A-Za-z0-9._~+/=-]{8,}`)
 	knownToken = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)`)
 )
+
+const plainHost = `(?:\[[^\]\s]+\]|[A-Za-z0-9_.-]+)(?::[0-9]{1,5})?`
 
 // credentials returns the passwords and tokens inside URLs and DSNs in value.
 func credentials(value string) (found []string) {
@@ -247,15 +247,22 @@ func newMask(values []string) Mask {
 func (m Mask) Text(text string) string { return m.text(text, false) }
 
 // Command is Text for a shell command, where "API_KEY= pytest" runs pytest.
-func (m Mask) Command(command string) string { return m.text(command, true) }
+func (m Mask) Command(command string) string {
+	return m.text(newMask(inText(command)).replace(hideEscaped(command)), true)
+}
+
+func (m Mask) replace(text string) string {
+	if m.values == nil {
+		return text
+	}
+	return m.values.Replace(text)
+}
 
 func (m Mask) text(text string, shell bool) string {
 	if text == "" {
 		return text
 	}
-	if m.values != nil {
-		text = m.values.Replace(text)
-	}
+	text = m.replace(text)
 	text = privateKey.ReplaceAllLiteralString(text, hidden)
 	text = urlPassword.ReplaceAllStringFunc(text, func(match string) string {
 		part := urlPassword.FindStringSubmatch(match)
