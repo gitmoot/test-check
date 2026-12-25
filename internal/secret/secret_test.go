@@ -10,26 +10,67 @@ import (
 )
 
 func TestSplitRemovesOnlyWhatLooksLikeASecret(t *testing.T) {
-	environ := []string{
+	ordinary := []string{
 		"PATH=/bin", "HOME=/root", "PWD=/work", "OLDPWD=/old", "GOCACHE=/cache", "GOTOOLCHAIN=local",
 		"GIT_AUTHOR_NAME=someone", "SSH_AUTH_SOCK=/run/agent", "BROKER_TOKEN_FILE=/etc/token", "API_URL=https://example.org/x",
-		"OPENROUTER_API_KEY=value-of-key", "DB_PASSWORD=value-of-password", "MYSQL_PWD=value-of-pwd", "GATEWAY_AUTH=value-of-auth",
-		"DATABASE_URL=postgres://user:value-in-url@db/x", "KEPT_TOKEN=value-of-kept",
+		"MAX_TOKENS=4096000", "TOKENIZERS_PARALLELISM=enabled", "KEYCLOAK_REALM=master-realm", "COMPASS_MODE=needle",
+		"CONDA_PASSTHRU=package", "GIT_ASKPASS=/bin/askpass", "GOAUTH=netrc-only", "IMAGE=redis:7@sha256:0123456789", "LISTEN=http://localhost:8080/a@b",
+		"REMOTE=git@github.com:owner/repo", "PG=postgres://postgres@localhost/x",
 	}
-	env, removed, mask := Split(environ, []string{"KEPT_TOKEN"})
-	if want := append(append([]string{}, environ[:10]...), "KEPT_TOKEN=value-of-kept"); !reflect.DeepEqual(env, want) {
-		t.Errorf("env = %q, want %q", env, want)
+	secrets := []string{
+		"OPENROUTER_API_KEY=value-of-key", "DB_PASSWORD=value-of-password", "PGPASSWORD=value-of-pg", "MYSQL_PWD=value-of-pwd",
+		"GATEWAY_AUTH=value-of-auth", "SESSION_COOKIE=value-of-cookie", "db_token=value-of-lower", "STRIPE_KEY2=value-of-second",
+		"DATABASE_URL=postgres://user:value-in-url@db/x", "SLASH=amqp://user:value/in/slash@mq/x", "DSN=root:value-in-dsn@tcp(db:3306)/x",
+		"GIT_REMOTE=https://value-as-user@github.com/x", "ADO=Server=db;Password=value-in-ado;", "KEPT_TOKEN=value-of-kept",
 	}
-	if want := []string{"DATABASE_URL", "DB_PASSWORD", "GATEWAY_AUTH", "MYSQL_PWD", "OPENROUTER_API_KEY"}; !reflect.DeepEqual(removed, want) {
-		t.Errorf("removed = %q, want %q", removed, want)
+	s := Split(append(append([]string{}, ordinary...), secrets...), []string{"KEPT_TOKEN"}, "sh run.sh")
+	if want := append(append([]string{}, ordinary...), "KEPT_TOKEN=value-of-kept"); !reflect.DeepEqual(s.Env, want) {
+		t.Errorf("env = %q, want %q", s.Env, want)
 	}
-	for _, value := range []string{"value-of-key", "value-of-password", "value-of-pwd", "value-of-auth", "value-in-url", "value-of-kept"} {
-		if got := mask.Text("got " + value + " here"); got != "got *** here" {
+	if len(s.Removed) != len(secrets)-1 {
+		t.Errorf("removed = %q", s.Removed)
+	}
+	for _, value := range []string{"value-of-key", "value-of-password", "value-of-pg", "value-of-pwd", "value-of-auth", "value-of-cookie", "value-of-lower",
+		"value-of-second", "value-in-url", "value/in/slash", "value-in-dsn", "value-as-user", "value-in-ado", "value-of-kept"} {
+		if got := s.Mask.Text("got " + value + " here"); got != "got *** here" {
 			t.Errorf("mask.Text with %s = %q", value, got)
 		}
 	}
-	if got := mask.Text("open /etc/token: someone in /run/agent"); got != "open /etc/token: someone in /run/agent" {
-		t.Errorf("ordinary values were hidden: %q", got)
+	for _, entry := range ordinary {
+		if got := s.Mask.Text(entry); got != entry {
+			t.Errorf("ordinary setting changed: %q", got)
+		}
+	}
+}
+
+func TestSecretsInTheCommandAreHiddenEverywhere(t *testing.T) {
+	command := `export DB_PASSWORD=inline-one MYSQL_PWD='inline-two' SESSION_COOKIE="inline-three" GATEWAY_AUTH=inline-four; API_KEY=$FROM_SHELL OTHER_KEY="${ALSO_SHELL}" MAX_TOKENS=4096000 sh x.sh`
+	mask := Split(nil, nil, command).Mask
+	if got := mask.Text(command); strings.Contains(got, "inline-") || !strings.Contains(got, "MAX_TOKENS=4096000 sh x.sh") {
+		t.Errorf("command = %q", got)
+	}
+	if got, want := mask.Text("conn inline-one inline-two inline-three inline-four FROM_SHELL ALSO_SHELL"), "conn *** *** *** *** FROM_SHELL ALSO_SHELL"; got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+}
+
+func TestTailHidesBeforeItCuts(t *testing.T) {
+	const s = "known-value-0123456789"
+	mask := Split([]string{"A_KEY=" + s}, nil, "").Mask
+	for _, before := range []int{0, 100, window - 5, window + 10, 3 * window} {
+		for end := 1900; end < 2030; end += 6 {
+			got := mask.Tail(strings.Repeat("x", before)+s+strings.Repeat("y", end), 2000)
+			if strings.Contains(got, "0123") || len(got) > 2003 {
+				t.Fatalf("before %d, end %d: %q", before, end, got)
+			}
+		}
+	}
+	// Hiding shrinks this output from the searched window to less than the
+	// tail, so the value cut at the start of the window would be shown.
+	long := strings.Repeat("0123", 75)
+	mask = Split([]string{"A_KEY=" + long}, nil, "").Mask
+	if got := mask.Tail(strings.Repeat(long, 1000), 2000); strings.Contains(got, "0123") {
+		t.Errorf("part of a value left: %.80q", got)
 	}
 }
 
@@ -39,6 +80,8 @@ func TestTextHidesSecretsTheEnvironmentDoesNotKnow(t *testing.T) {
 		"DB_PASSWORD=" + s, "DB_PASSWORD='" + s + " and more'", `"DB_PASSWORD": "` + s + `"`, `{\"password\": \"` + s + `\"}`,
 		"host=db password=" + s + " user=x", "postgres://user:" + s + "@db/x", "Authorization: Bearer " + s, "authorization: Basic " + s,
 		"-----BEGIN RSA PRIVATE KEY-----\n" + s + "\n-----END RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n" + s,
+		"MYSQL_PWD=" + s, "SESSION_COOKIE: " + s, "GATEWAY_AUTH=" + s, "x-api-key: " + s, `{"dbPassword":"` + s + `"}`, "env:DB_PASSWORD=" + s,
+		"root:" + s + "@tcp(db:3306)/x", "https://" + s + "@github.com/x", "Server=db;Password=" + s + ";",
 		"key sk-" + s + s, "ghp_" + strings.Repeat("a1B2", 9) + "\nSTRIPE_SECRET=" + s,
 	} {
 		if got := (Mask{}).Text(text); strings.Contains(got, "unknown") || strings.Contains(got, "a1B2") {
@@ -48,6 +91,8 @@ func TestTextHidesSecretsTheEnvironmentDoesNotKnow(t *testing.T) {
 	for _, text := range []string{
 		"--- FAIL: TestKeyOrder (0.00s)", "keys_test.go:12: got key: b, want a", "monkey: 3 tokens", "FAILED tests/test_token.py::test_a - assert 1 == 2",
 		"http://localhost:8080/a@b", "undefined: Tokenizer",
+		"--- PASS: TestKeyOrder (0.00s)", "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\n=== RUN   TestB\nPASS\nok  \tpkg\t0.1s",
+		"test_v.py::TestPassword::test_reset PASSED", "PASS: test_a", "test_password (test_v.TestPassword.test_password) ... ok", "if password == other {", "KEY: x",
 	} {
 		if got := (Mask{}).Text(text); got != text {
 			t.Errorf("Text(%q) = %q, want it unchanged", text, got)
@@ -70,7 +115,7 @@ func TestTextNeverLeavesAKnownValueSeeded(t *testing.T) {
 		first := "a" + word(minValue, 40) + "z"
 		// One value inside another is the case where order matters.
 		second := first + word(1, 10) + "q"
-		_, _, mask := Split([]string{"A_KEY=" + first, "B_KEY=" + second}, nil)
+		mask := Split([]string{"A_KEY=" + first, "B_KEY=" + second}, nil, "").Mask
 		quoted, _ := json.Marshal(second)
 		text := word(0, 30) + first + word(0, 30) + second + "|" + url.QueryEscape(first) + "|" + string(quoted) + word(0, 30)
 		got := mask.Text(text)

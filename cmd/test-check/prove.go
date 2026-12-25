@@ -88,25 +88,25 @@ func runProve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "restored")
 		return 0
 	}
-	names, keep := splitList(*each), splitList(*keepEnv)
+	names := splitList(*each)
 	if len(names) > 0 && !strings.Contains(*test, prove.NamePlaceholder) {
 		fmt.Fprintln(stderr, "test-check prove: --each needs {name} in --test")
 		return exitUsage
 	}
-	_, _, mask := secret.Split(os.Environ(), nil)
+	session := secret.Split(os.Environ(), splitList(*keepEnv), *test)
 	commandArgs := make([]string, len(args))
 	for i, arg := range args {
-		commandArgs[i] = strconv.Quote(mask.Text(arg))
+		commandArgs[i] = strconv.Quote(session.Mask.Text(arg))
 	}
 	rec := startReceipt("prove", *dir, *base, "test-check prove "+strings.Join(commandArgs, " "), true)
-	report, err := prove.Run(ctx, prove.Options{Dir: *dir, Base: *base, Test: *test, Each: names, Timeout: *timeout, Pieces: *pieces, MaxPieces: *maxPieces, KeepEnv: keep})
+	report, err := prove.Run(ctx, prove.Options{Dir: *dir, Base: *base, Test: *test, Each: names, Timeout: *timeout, Pieces: *pieces, MaxPieces: *maxPieces, Session: session})
 	if err != nil {
 		report.Outcome = "error"
 	}
 	if len(report.HiddenEnv) > 0 {
 		fmt.Fprintf(stderr, "test-check prove: not passed to the tests, because they look like secrets: %s. If a test needs one: --env NAME\n", strings.Join(report.HiddenEnv, ", "))
 	}
-	fields := rec.proof(report, mask.Text(*test), err, stderr)
+	fields := rec.proof(report, *test, session.Mask, err, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "test-check prove: %v\n", err)
 		if *asJSON {

@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/test-check/internal/check"
 	"github.com/gitmoot/test-check/internal/prove"
 	"github.com/gitmoot/test-check/internal/receipt"
+	"github.com/gitmoot/test-check/internal/secret"
 	"github.com/gitmoot/test-check/internal/source"
 )
 
@@ -104,7 +105,8 @@ func (r *commandReceipt) save(outcome string, runErr error, outputs []receipt.Ou
 	return receiptFields{Receipt: paths.Receipt, ReceiptStatus: "saved"}
 }
 
-func (r *commandReceipt) proof(report prove.Report, command string, runErr error, stderr io.Writer) receiptFields {
+func (r *commandReceipt) proof(report prove.Report, command string, mask secret.Mask, runErr error, stderr io.Writer) receiptFields {
+	command = mask.Text(command)
 	if report.Base != "" {
 		r.record.Base = report.Base
 	}
@@ -129,7 +131,7 @@ func (r *commandReceipt) proof(report prove.Report, command string, runErr error
 	addOutput("old", report.OldOutput)
 	for _, test := range report.Tests {
 		item := receipt.Test{Name: test.Name, Command: strings.ReplaceAll(command, prove.NamePlaceholder, test.Name), Outcome: test.Outcome,
-			NewExecution: executionObserved(test.NewOutput, test.Name), OldExecution: executionObserved(test.OldOutput, test.Name)}
+			NewExecution: executionObserved(test.NewRaw, test.Name), OldExecution: executionObserved(test.OldRaw, test.Name)}
 		if test.BuildErrorSuspected {
 			item.Warnings = append(item.Warnings, "old_code_build_failed")
 		}
@@ -146,7 +148,7 @@ func (r *commandReceipt) proof(report prove.Report, command string, runErr error
 	}
 	if len(report.Tests) == 0 {
 		seen := make(map[string]bool)
-		for _, text := range []string{report.NewOutput, report.OldOutput} {
+		for _, text := range []string{report.NewRaw, report.OldRaw} {
 			for _, match := range runnerNames.FindAllStringSubmatch(text, -1) {
 				name := ""
 				for _, captured := range match[1:] {
@@ -159,8 +161,13 @@ func (r *commandReceipt) proof(report prove.Report, command string, runErr error
 					continue
 				}
 				seen[name] = true
-				r.record.Tests = append(r.record.Tests, receipt.Test{Name: name, Command: command, Outcome: "aggregate_only",
-					NewExecution: executionObserved(report.NewOutput, name), OldExecution: executionObserved(report.OldOutput, name)})
+				shown := name
+				// A parameter or subtest name is data and can hold a secret.
+				if at := strings.IndexAny(name, "[/"); at >= 0 {
+					shown = name[:at] + mask.Text(name[at:])
+				}
+				r.record.Tests = append(r.record.Tests, receipt.Test{Name: shown, Command: command, Outcome: "aggregate_only",
+					NewExecution: executionObserved(report.NewRaw, name), OldExecution: executionObserved(report.OldRaw, name)})
 			}
 		}
 	}

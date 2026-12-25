@@ -223,6 +223,62 @@ func TestProofKeepsSessionSecretsAwayFromTestsAndReceipts(t *testing.T) {
 	}
 }
 
+func TestHiddenWordsDoNotChangeWhatAReceiptRecords(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("DEMO_PASSWORD", "password")
+	dir := receiptFixture(t)
+	for _, args := range [][]string{
+		{"--test", "echo 'test_password (test_v.TestPassword.test_password) ... '; sh value_test.sh"},
+		{"--each", "test_password", "--test", "echo '{name} (test_v.TestPassword.{name}) ... '; sh value_test.sh"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(append([]string{"prove", "--dir", dir, "--base", "main", "--json"}, args...), &stdout, &stderr); code != 0 {
+			t.Fatalf("exit=%d: %s %s", code, stdout.String(), stderr.String())
+		}
+		var response struct{ Receipt string }
+		if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(response.Receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			Tests []struct {
+				Name string `json:"name"`
+				New  string `json:"new_execution"`
+				Old  string `json:"old_execution"`
+			} `json:"tests"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			t.Fatal(err)
+		}
+		if len(record.Tests) != 1 || record.Tests[0].Name != "test_password" || record.Tests[0].New != "observed" || record.Tests[0].Old != "observed" {
+			t.Errorf("%q: tests = %+v", args, record.Tests)
+		}
+	}
+}
+
+func TestPieceSnippetHidesSecrets(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("DEMO_TOKEN", "snippet-value-84")
+	dir := receiptFixture(t)
+	proofWrite(t, dir, "value.go", "package value\n")
+	proofGit(t, dir, "add", "value.go")
+	proofGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "go", "--", "value.go")
+	proofGit(t, dir, "switch", "-qc", "change")
+	// The cut at 120 characters falls inside the second value.
+	proofWrite(t, dir, "value.go", "package value\n\nvar Fallback = \"snippet-value-84\" // "+strings.Repeat("x", 70)+" snippet-value-84\n")
+	for _, limit := range []string{"60", "1"} {
+		var stdout, stderr bytes.Buffer
+		run([]string{"prove", "--dir", dir, "--base", "main", "--json", "--pieces", "--max-pieces", limit, "--test", "sh value_test.sh"}, &stdout, &stderr)
+		if out := stdout.String() + stderr.String(); strings.Contains(out, "snippet-") || !strings.Contains(out, "var Fallback = ") {
+			t.Errorf("--max-pieces %s: %s", limit, out)
+		}
+	}
+}
+
 func receiptFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
