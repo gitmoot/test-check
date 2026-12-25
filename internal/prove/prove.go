@@ -246,8 +246,9 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 	report.Tests = results
 	var candidates []int
 	for i, name := range names {
-		results[i].Name = name
-		results[i].NewExecution, results[i].OldExecution = ExecutionUnknown, ExecutionUnknown
+		results[i] = TestResult{Name: name, NewExecution: ExecutionUnknown, OldExecution: ExecutionUnknown}
+	}
+	for i, name := range names {
 		run, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts)
 		results[i].NewOutput, results[i].NewExecution = run.shown, executionObserved(run.rawTail(), name)
 		if interruptedRun(err) {
@@ -258,7 +259,7 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 		case err != nil:
 			results[i].Outcome = OutcomeFailsOnNew
 		case !strings.Contains(run.raw, name):
-			results[i].Outcome = OutcomeNotRun
+			results[i].Outcome, results[i].NewExecution = OutcomeNotRun, ExecutionNotObserved
 		default:
 			candidates = append(candidates, i)
 		}

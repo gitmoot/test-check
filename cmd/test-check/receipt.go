@@ -105,7 +105,7 @@ func (r *commandReceipt) save(outcome string, runErr error, outputs []receipt.Ou
 }
 
 func (r *commandReceipt) proof(report prove.Report, command string, mask secret.Mask, runErr error, stderr io.Writer) receiptFields {
-	command = mask.Text(command)
+	command = mask.Command(command)
 	if report.Base != "" {
 		r.record.Base = report.Base
 	}
@@ -133,9 +133,6 @@ func (r *commandReceipt) proof(report prove.Report, command string, mask secret.
 			NewExecution: test.NewExecution, OldExecution: test.OldExecution}
 		if test.BuildErrorSuspected {
 			item.Warnings = append(item.Warnings, "old_code_build_failed")
-		}
-		if test.Outcome == prove.OutcomeNotRun {
-			item.NewExecution = "not_observed"
 		}
 		r.record.Tests = append(r.record.Tests, item)
 		addOutput(test.Name+"/new", test.NewOutput)

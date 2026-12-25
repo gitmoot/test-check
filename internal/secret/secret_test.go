@@ -15,6 +15,7 @@ func TestSplitRemovesOnlyWhatLooksLikeASecret(t *testing.T) {
 		"GIT_AUTHOR_NAME=someone", "SSH_AUTH_SOCK=/run/agent", "BROKER_TOKEN_FILE=/etc/token", "API_URL=https://example.org/x",
 		"MAX_TOKENS=4096000", "TOKENIZERS_PARALLELISM=enabled", "KEYCLOAK_REALM=master-realm", "COMPASS_MODE=needle",
 		"CONDA_PASSTHRU=package", "GIT_ASKPASS=/bin/askpass", "GOAUTH=netrc-only", "IMAGE=redis:7@sha256:0123456789", "LISTEN=http://localhost:8080/a@b",
+		"MAX_KEYS=1000000", "NUM_KEYS=100000", "KEYS_PER_PAGE=500000",
 		"VAPID_SUBJECT=mailto:admin@example.com", "PKG=npm:lodash@4.17.21", "OWNER=user:alice@example.org", "EMPTY_TOKEN=", "EMPTY_DSN=host=localhost password= dbname=test", `EMPTY_JSON={"password":""}`,
 		"REMOTE=git@github.com:owner/repo", "PG=postgres://postgres@localhost/x",
 	}
@@ -22,7 +23,8 @@ func TestSplitRemovesOnlyWhatLooksLikeASecret(t *testing.T) {
 		"OPENROUTER_API_KEY=value-of-key", "DB_PASSWORD=value-of-password", "PGPASSWORD=value-of-pg", "MYSQL_PWD=value-of-pwd",
 		"GATEWAY_AUTH=value-of-auth", "SESSION_COOKIE=value-of-cookie", "db_token=value-of-lower", "STRIPE_KEY2=value-of-second",
 		"DATABASE_URL=postgres://user:value-in-url@db/x", "SLASH=amqp://user:value/in/slash@mq/x", "DSN=root:value-in-dsn@tcp(db:3306)/x",
-		"SSHPASS=value-of-ssh", "API_KEYS=value-of-keys", "PLAIN=user:value-in-plain@db:3306/x",
+		"SSHPASS=value-of-ssh", "API_KEYS=value-of-keys", "PLAIN=user:value-in-plain@db:3306/x", "HOSTS=user:value-many@h1:3306,h2:3306/db", "V6=user:value-six@[::1]:5432/db", "QUERY=user:value-query@db:5432?ssl=1",
+		"AT=user:value@with-at@db:3306/x", "SPACED=Server=x;Password= value-spaced;",
 		"GIT_REMOTE=https://value-as-user@github.com/x", "ADO=Server=db;Password=value-in-ado;", "KEPT_TOKEN=value-of-kept",
 	}
 	s := Split(append(append([]string{}, ordinary...), secrets...), []string{"KEPT_TOKEN"}, "sh run.sh")
@@ -33,7 +35,7 @@ func TestSplitRemovesOnlyWhatLooksLikeASecret(t *testing.T) {
 		t.Errorf("removed = %q", s.Removed)
 	}
 	for _, value := range []string{"value-of-key", "value-of-password", "value-of-pg", "value-of-pwd", "value-of-auth", "value-of-cookie", "value-of-lower",
-		"value-of-second", "value-of-ssh", "value-of-keys", "value-in-plain", "value-in-url", "value/in/slash", "value-in-dsn", "value-as-user", "value-in-ado", "value-of-kept"} {
+		"value-of-second", "value-of-ssh", "value-of-keys", "value-in-plain", "value-many", "value-six", "value-query", "value@with-at", "value-spaced", "value-in-url", "value/in/slash", "value-in-dsn", "value-as-user", "value-in-ado", "value-of-kept"} {
 		if got := s.Mask.Text("got " + value + " here"); got != "got *** here" {
 			t.Errorf("mask.Text with %s = %q", value, got)
 		}
@@ -65,12 +67,21 @@ func TestCommandValuesAreReadAsShellWords(t *testing.T) {
 		`sh -c 'DB_PASSWORD=inner-value sh x.sh'`:                "inner-value",
 		`sh -c "DB_PASSWORD='inner-value' sh x.sh"`:              "inner-value",
 		`curl -H "X-Auth-Token: header-value" http://localhost/`: "header-value",
+		`curl -H 'X-Api-Key:header-value' http://localhost/`:     "header-value",
+		`curl -H "Authorization: Bearer header-value"`:           "header-value",
+		`curl -d '{"token":"inner-value"}' http://localhost/`:    "inner-value",
+		`curl -d '{"a":[{"password": "inner-value"}]}'`:          "inner-value",
+		`env "DB_PASSWORD=ab12,cd34efgh" sh x.sh`:                "ab12,cd34efgh",
+		`sh -c 'DB_PASSWORD=ab12,cd34efgh sh x.sh'`:              "ab12,cd34efgh",
+		`mysql --password=inner-value`:                           "inner-value",
+		`sh -c "sh -c 'DB_PASSWORD=inner-value sh x.sh'"`:        "inner-value",
+		`DB_PASSWORD='$inner-value' sh x.sh`:                     "$inner-value",
 	} {
 		mask := Split(nil, nil, command).Mask
 		if got := mask.Text("got " + printed + " here"); got != "got *** here" {
 			t.Errorf("%s: output %q", command, got)
 		}
-		got := mask.Text(command)
+		got := mask.Command(command)
 		for _, part := range []string{"cd34", "rest", "slash", "inner", "header-"} {
 			if strings.Contains(got, part) {
 				t.Errorf("%s: command saved as %q", command, got)
@@ -82,12 +93,44 @@ func TestCommandValuesAreReadAsShellWords(t *testing.T) {
 		`API_KEY="$FROM_SHELL" sh x.sh`,
 	} {
 		mask := Split(nil, nil, command).Mask
-		if got := mask.Text(command); got != command && !strings.Contains(command, "$") {
+		if got := mask.Command(command); got != command && !strings.Contains(command, "$") {
 			t.Errorf("command changed: %q", got)
 		}
 		words := "pytest-9.2.0 python3 auth_test testDebugUnitTest integration FROM_SHELL"
 		if got := mask.Text(words); got != words {
 			t.Errorf("%s: ordinary output changed: %q", command, got)
+		}
+	}
+}
+
+func TestHidingInACommandKeepsTheRest(t *testing.T) {
+	for command, want := range map[string]string{
+		`env "API_KEY=foobar99" sh -c "sh v_test.sh visible"`:       `env "API_KEY=***" sh -c "sh v_test.sh visible"`,
+		`sh -c "DB_PASSWORD=\"foobar99\" sh v_test.sh visible"`:     `sh -c "DB_PASSWORD=*** sh v_test.sh visible"`,
+		`API_KEY=foobar99 OTHER_KEY= sh v_test.sh`:                  `API_KEY=*** OTHER_KEY= sh v_test.sh`,
+		`curl -H 'X-Api-Key:foobar99' http://localhost && echo end`: `curl -H 'X-Api-Key:***' http://localhost && echo end`,
+	} {
+		if got := Split(nil, nil, command).Mask.Command(command); got != want {
+			t.Errorf("command = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestShellWordsNeverPanicOrLoseAValueSeeded(t *testing.T) {
+	random := rand.New(rand.NewSource(2))
+	pieces := []string{"'", `"`, `\`, " ", "=", ":", "$", "{", "}", ";", "\n", "a", "KEY", "API_KEY=", "ü", "x y"}
+	for i := 0; i < 500; i++ {
+		var b strings.Builder
+		for n := random.Intn(12); n > 0; n-- {
+			b.WriteString(pieces[random.Intn(len(pieces))])
+		}
+		_ = inCommand(b.String(), 3)
+		// A correctly quoted value is found whole, whatever is in it.
+		value := "v" + b.String() + "-end-9"
+		quoted := "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+		mask := Split(nil, nil, "true; API_KEY="+quoted+" sh x.sh").Mask
+		if got := mask.Text("<" + value + ">"); got != "<***>" {
+			t.Fatalf("run %d: %q left as %q", i, value, got)
 		}
 	}
 }
@@ -120,7 +163,7 @@ func TestTextHidesSecretsTheEnvironmentDoesNotKnow(t *testing.T) {
 		"-----BEGIN RSA PRIVATE KEY-----\n" + s + "\n-----END RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n" + s,
 		"MYSQL_PWD=" + s, "SESSION_COOKIE: " + s, "GATEWAY_AUTH=" + s, "x-api-key: " + s, `{"dbPassword":"` + s + `"}`, "env:DB_PASSWORD=" + s,
 		"root:" + s + "@tcp(db:3306)/x", "https://" + s + "@github.com/x", "Server=db;Password=" + s + ";",
-		`{"access_token":"` + s + `"}`, "client_secret=" + s, `{"accessToken": "` + s + `"}`, "DB_PASSWORD = " + s,
+		`{"access_token":"` + s + `"}`, "client_secret=" + s, `{"accessToken": "` + s + `"}`, "DB_PASSWORD = " + s, "API_KEY= " + s, `password= "` + s + `"`, "MY_API_KEYS=" + s,
 		"key sk-" + s + s, "ghp_" + strings.Repeat("a1B2", 9) + "\nSTRIPE_SECRET=" + s,
 	} {
 		if got := (Mask{}).Text(text); strings.Contains(got, "unknown") || strings.Contains(got, "a1B2") {
@@ -132,6 +175,7 @@ func TestTextHidesSecretsTheEnvironmentDoesNotKnow(t *testing.T) {
 		"http://localhost:8080/a@b", "undefined: Tokenizer",
 		"--- PASS: TestKeyOrder (0.00s)", "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\n=== RUN   TestB\nPASS\nok  \tpkg\t0.1s",
 		"test_v.py::TestPassword::test_reset PASSED", "PASS: test_a", "test_password (test_v.TestPassword.test_password) ... ok", "if password == other {", "KEY: x",
+		"KEYS=5 TOTAL_KEYS: 42", "next_token: expected ident", "invalid_token: expired", "test_refresh_token: ok", "test_password: ok", "next_token = tokens[0]",
 		"Done. PASS=5 WARN=0", "token: expected ident", "host=localhost password= dbname=test",
 	} {
 		if got := (Mask{}).Text(text); got != text {

@@ -9,7 +9,9 @@ import (
 
 const (
 	ExecutionObserved = "observed"
-	ExecutionUnknown  = "unknown"
+	// ExecutionNotObserved: the output never mentions the test.
+	ExecutionNotObserved = "not_observed"
+	ExecutionUnknown     = "unknown"
 )
 
 // Execution says whether the runner's output showed a test running on the new

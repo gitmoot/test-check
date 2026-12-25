@@ -96,7 +96,7 @@ func runProve(args []string, stdout, stderr io.Writer) int {
 	session := secret.Split(os.Environ(), splitList(*keepEnv), *test)
 	commandArgs := make([]string, len(args))
 	for i, arg := range args {
-		commandArgs[i] = strconv.Quote(session.Mask.Text(arg))
+		commandArgs[i] = strconv.Quote(session.Mask.Command(arg))
 	}
 	rec := startReceipt("prove", *dir, *base, "test-check prove "+strings.Join(commandArgs, " "), true)
 	report, err := prove.Run(ctx, prove.Options{Dir: *dir, Base: *base, Test: *test, Each: names, Timeout: *timeout, Pieces: *pieces, MaxPieces: *maxPieces, Session: session})
