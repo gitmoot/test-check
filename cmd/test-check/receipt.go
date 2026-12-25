@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -131,7 +130,7 @@ func (r *commandReceipt) proof(report prove.Report, command string, mask secret.
 	addOutput("old", report.OldOutput)
 	for _, test := range report.Tests {
 		item := receipt.Test{Name: test.Name, Command: strings.ReplaceAll(command, prove.NamePlaceholder, test.Name), Outcome: test.Outcome,
-			NewExecution: executionObserved(test.NewRaw, test.Name), OldExecution: executionObserved(test.OldRaw, test.Name)}
+			NewExecution: test.NewExecution, OldExecution: test.OldExecution}
 		if test.BuildErrorSuspected {
 			item.Warnings = append(item.Warnings, "old_code_build_failed")
 		}
@@ -146,30 +145,9 @@ func (r *commandReceipt) proof(report prove.Report, command string, mask secret.
 		r.record.Pieces = append(r.record.Pieces, receipt.Piece{File: piece.File, Line: piece.Line, Outcome: piece.Outcome, Reason: piece.Reason, BuildErrorSuspected: piece.BuildErrorSuspected})
 		addOutput(fmt.Sprintf("%s:%d/old", piece.File, piece.Line), piece.OldOutput)
 	}
-	if len(report.Tests) == 0 {
-		seen := make(map[string]bool)
-		for _, text := range []string{report.NewRaw, report.OldRaw} {
-			for _, match := range runnerNames.FindAllStringSubmatch(text, -1) {
-				name := ""
-				for _, captured := range match[1:] {
-					if captured != "" {
-						name = captured
-						break
-					}
-				}
-				if seen[name] {
-					continue
-				}
-				seen[name] = true
-				shown := name
-				// A parameter or subtest name is data and can hold a secret.
-				if at := strings.IndexAny(name, "[/"); at >= 0 {
-					shown = name[:at] + mask.Text(name[at:])
-				}
-				r.record.Tests = append(r.record.Tests, receipt.Test{Name: shown, Command: command, Outcome: "aggregate_only",
-					NewExecution: executionObserved(report.NewRaw, name), OldExecution: executionObserved(report.OldRaw, name)})
-			}
-		}
+	for _, seen := range report.Executions {
+		r.record.Tests = append(r.record.Tests, receipt.Test{Name: seen.Name, Command: command, Outcome: "aggregate_only",
+			NewExecution: seen.New, OldExecution: seen.Old})
 	}
 	if report.BuildErrorSuspected {
 		r.record.Warnings = append(r.record.Warnings, "old_code_build_failed")
@@ -182,19 +160,6 @@ func (r *commandReceipt) proof(report prove.Report, command string, mask secret.
 		outcome = "error"
 	}
 	return r.save(outcome, runErr, outputs, stderr)
-}
-
-var runnerNames = regexp.MustCompile(`(?m)^(?:=== RUN\s+(\S+)|[^\r\n]*::(test\S+)\s+(?:PASSED|FAILED)|((?:test)\S*) \([^\r\n]+\) \.\.\.)`)
-
-// Unsupported runners and truncated output are unknown, not evidence that a
-// test was skipped. Only concrete verbose Go/Python markers show execution.
-func executionObserved(output, name string) string {
-	quoted := regexp.QuoteMeta(name)
-	marker := regexp.MustCompile(`(?m)^(=== RUN\s+` + quoted + `(?:\s|$)|[^\r\n]*::` + quoted + `(?:\s|\[)|` + quoted + ` \([^\r\n]+\) \.\.\.)`)
-	if marker.MatchString(output) {
-		return "observed"
-	}
-	return "unknown"
 }
 
 func writeReceiptError(stdout io.Writer, err error, fields receiptFields) {

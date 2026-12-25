@@ -43,13 +43,14 @@ func Split(environ, keep []string, command string) Session {
 		kept[name] = true
 	}
 	var s Session
-	values := assigned(command, isSecretName, true)
-	values = append(values, credentials(command)...)
+	values := append(inCommand(command), credentials(command)...)
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
 		found := credentials(value)
-		found = append(found, assigned(value, isPasswordName, false)...)
-		if isSecretName(name) {
+		eachAssignment(value, func(name string, _ bool) bool { return isPasswordName(name) }, func(start, end int) {
+			found = append(found, value[start:end])
+		})
+		if value != "" && isSecretName(name) {
 			found = append(found, value)
 		}
 		values = append(values, found...)
@@ -65,10 +66,12 @@ func Split(environ, keep []string, command string) Session {
 }
 
 var (
-	secretWord = regexp.MustCompile(`^(?:PASS|AUTH|KEY|COOKIES?|CREDENTIALS?|.*(?:PASSWORD|PASSWD|PASSPHRASE|SECRETS?|TOKEN|APIKEY|ACCESSKEY|PRIVATEKEY))[0-9]*$`)
+	secretWord = regexp.MustCompile(`^(?:PASS|SSHPASS|AUTH|KEYS?|COOKIES?|CREDENTIALS?|.*(?:PASSWORD|PASSWD|PASSPHRASE|SECRETS?|TOKEN|APIKEY|ACCESSKEY|PRIVATEKEY))[0-9]*$`)
 	placeWord  = regexp.MustCompile(`^(?:FILE|PATH|DIR|HOME|SOCK|URL|URI|HOST|PORT)$`)
-	// camelCase or a last word in lower case, as in JSON, headers and DSNs.
-	lowerPassword = regexp.MustCompile(`^(?:(?:[a-zA-Z0-9]+[_-])*(?:[Pp]assw(?:or)?d|[Pp]assphrase|api[_-]?key|Pwd)|[a-z][a-zA-Z0-9]*Passw(?:or)?d)$`)
+	// camelCase or a last word in lower case, as in JSON, headers and DSNs. A
+	// lower-case token or secret counts only in a longer name: tests and
+	// parsers print "token: x".
+	lowerPassword = regexp.MustCompile(`^(?:(?:[a-zA-Z0-9]+[_-])*(?:[Pp]assw(?:or)?d|[Pp]assphrase|api[_-]?key|Pwd)|(?:[a-z0-9]+[_-])+(?:token|secret)|[a-z][a-zA-Z0-9]*Passw(?:or)?d|(?:access|refresh|id)Token|clientSecret)$`)
 )
 
 // isSecretName is the one decision which variable holds a secret. It looks at
@@ -92,61 +95,106 @@ func isSecretName(name string) bool {
 func isPasswordName(name string) bool { return lowerPassword.MatchString(name) }
 
 // isSecretLabel decides for NAME=value or NAME: value in running text, where
-// only names written like a variable count: test runners print "PASS:" and
-// failures print "got key: b".
+// only names written like a variable count: test runners print "PASS:" or
+// "PASS=5", and failures print "got key: b".
 func isSecretLabel(name string, colon bool) bool {
 	if isPasswordName(name) {
 		return true
 	}
-	if name != strings.ToUpper(name) || colon && !strings.ContainsAny(name, "_-") {
+	if name == "PASS" || name != strings.ToUpper(name) || colon && !strings.ContainsAny(name, "_-") {
 		return false
 	}
 	return isSecretName(name)
 }
 
 var (
-	label       = regexp.MustCompile(`([A-Za-z0-9_-]+)\\*["']?[ \t]*([=:])[ \t]*`)
+	label       = regexp.MustCompile(`([A-Za-z0-9_-]+)\\*["']?([ \t]*)([=:])([ \t]*)`)
 	labelValue  = regexp.MustCompile(`^(?:\\*"([^"\n]*?)\\*"|\\*'([^'\n]*?)\\*'|([^\s"',;=:][^\s"',;]*))`)
 	shellLookup = regexp.MustCompile(`^\$(?:\w|\{|\()`)
 )
 
 // eachAssignment calls visit with the position of every value whose name the
-// caller accepts.
-func eachAssignment(text string, accept func(name string, colon bool) bool, visit func(start, end int, value string, literal bool)) {
+// caller accepts. "NAME= word" gives NAME an empty value, as in a shell and in
+// key=value lists; "NAME = word" does not.
+func eachAssignment(text string, accept func(name string, colon bool) bool, visit func(start, end int)) {
 	from := 0
 	for from < len(text) {
 		m := label.FindStringSubmatchIndex(text[from:])
 		if m == nil {
 			return
 		}
-		name, at := strings.Trim(text[from+m[2]:from+m[3]], "-"), from+m[1]
-		from = at
-		if !accept(name, text[m[4]-m[1]+at] == ':') {
+		part := func(group int) string { return text[from+m[2*group] : from+m[2*group+1]] }
+		name, colon := strings.Trim(part(1), "-"), part(3) == ":"
+		empty := !colon && part(2) == "" && part(4) != ""
+		from += m[1]
+		if empty || !accept(name, colon) {
 			continue
 		}
-		v := labelValue.FindStringSubmatchIndex(text[at:])
+		v := labelValue.FindStringSubmatchIndex(text[from:])
 		if v == nil {
 			continue
 		}
 		for group := 1; group <= 3; group++ {
-			if v[2*group] >= 0 {
-				visit(at+v[2*group], at+v[2*group+1], text[at+v[2*group]:at+v[2*group+1]], group == 2)
+			if v[2*group] < v[2*group+1] {
+				visit(from+v[2*group], from+v[2*group+1])
 			}
 		}
-		from = at + v[1]
+		from += v[1]
 	}
 }
 
-// assigned returns the values given to accepted names in text. In a command, a
-// reference such as $NAME is not itself a value.
-func assigned(text string, accept func(string) bool, command bool) (values []string) {
-	eachAssignment(text, func(name string, _ bool) bool { return accept(name) }, func(_, _ int, value string, literal bool) {
-		if command && !literal && shellLookup.MatchString(value) {
+// inCommand returns the secrets written in a shell command. Each is returned
+// as eachAssignment reads it and as a whole shell word, because the command
+// may itself be inside quotes. "auth:test" is a build target, "X-Auth: value"
+// a header.
+func inCommand(command string) (values []string) {
+	accept := func(name string, colon bool) bool { return isSecretName(name) && !colon }
+	header := func(name string, colon bool) bool { return isSecretName(name) && colon }
+	eachAssignment(command, accept, func(start, end int) {
+		if command[start-1] != '\'' && shellLookup.MatchString(command[start:end]) {
 			return
 		}
-		values = append(values, value)
+		if start > 0 && (command[start-1] == '"' || command[start-1] == '\'') {
+			start--
+		}
+		written, value := shellWord(command[start:])
+		values = append(values, strings.Trim(command[start:end], `"'`), written, value)
+	})
+	eachAssignment(command, header, func(start, end int) {
+		if before := strings.TrimRight(command[:start], `"'\`); strings.HasSuffix(before, " ") && !shellLookup.MatchString(command[start:end]) {
+			values = append(values, command[start:end])
+		}
 	})
 	return values
+}
+
+// shellWord reads the first word of a shell command: as it is written and as
+// the shell passes it on. Both are empty when a quote does not end.
+func shellWord(text string) (written, value string) {
+	var b strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case quote == '\'' && c != '\'', quote == '"' && c != '"' && c != '\\':
+			b.WriteByte(c)
+		case quote != 0 && c == quote:
+			quote = 0
+		case c == '\\' && i+1 < len(text):
+			i++
+			b.WriteByte(text[i])
+		case c == '"' || c == '\'':
+			quote = c
+		case strings.IndexByte(" \t\n;|&()<>", c) >= 0:
+			return text[:i], b.String()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if quote != 0 {
+		return "", ""
+	}
+	return text, b.String()
 }
 
 var (
@@ -158,8 +206,9 @@ var (
 	urlToken = regexp.MustCompile(`(https?://)([^\s/:@"']{12,})@`)
 	// user:password@tcp(host), as the Go MySQL driver uses it.
 	driverPassword = regexp.MustCompile(`([A-Za-z0-9_.%-]+:)([^\s/"']+)@(?:tcp|unix)\(`)
-	// The same form without a known end is accepted only as a whole value.
-	plainPassword = regexp.MustCompile(`^([^\s:/@]+:)([^\s@/][^\s@]*)@([^\s:]+)`)
+	// Other drivers, only as a whole value and with a port or database after
+	// the host: npm:lodash@4.17.21 and mailto:a@example.org are no logins.
+	plainPassword = regexp.MustCompile(`^[^\s:/@]+:([^\s@/][^\s@]*)@[^\s@/:]+(?:/|:[0-9]{1,5}(?:/|$))`)
 
 	privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
 	bearer     = regexp.MustCompile(`(?i)\b(bearer\s+|authorization\\*["']?\s*[:=]\s*\\*["']?(?:basic\s+)?)[A-Za-z0-9._~+/=-]{8,}`)
@@ -183,9 +232,8 @@ func credentials(value string) (found []string) {
 	for _, m := range driverPassword.FindAllStringSubmatch(value, -1) {
 		found = append(found, m[2])
 	}
-	// image:tag@sha256:… is a container image, not a login.
-	if m := plainPassword.FindStringSubmatch(value); m != nil && m[3] != "sha256" {
-		found = append(found, m[2])
+	if m := plainPassword.FindStringSubmatch(value); m != nil {
+		found = append(found, m[1])
 	}
 	return found
 }
@@ -260,7 +308,7 @@ func (m Mask) Text(text string) string {
 
 	var out strings.Builder
 	done := 0
-	eachAssignment(text, isSecretLabel, func(start, end int, _ string, _ bool) {
+	eachAssignment(text, isSecretLabel, func(start, end int) {
 		out.WriteString(text[done:start])
 		out.WriteString(hidden)
 		done = end

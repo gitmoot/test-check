@@ -241,7 +241,8 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 		return report, nil
 	}
 	newRun, newErr := runTest(ctx, r.root, opts.Test, opts)
-	report.NewOutput, report.NewRaw = newRun.shown, newRun.rawTail()
+	report.NewOutput = newRun.shown
+	report.Executions = observedTests(newRun, testRun{}, opts.Session.Mask)
 	if interruptedRun(newErr) {
 		report.Reason = "new_run_interrupted"
 		return report, newErr
