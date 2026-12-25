@@ -64,10 +64,8 @@ type Report struct {
 	RevertedFiles       []string `json:"reverted_files"`
 	NewOutput           string   `json:"new_output,omitempty"`
 	OldOutput           string   `json:"old_output,omitempty"`
-	// NewRaw and OldRaw are the same tails before secrets were hidden. They
-	// only show which tests ran; never print or save them.
-	NewRaw string `json:"-"`
-	OldRaw string `json:"-"`
+	// Executions lists the tests seen in the output of a whole run.
+	Executions []Execution `json:"-"`
 	// Tests holds one result per test in per-test mode. The overall Outcome is
 	// proven only when every test is.
 	Tests []TestResult `json:"tests,omitempty"`
@@ -83,8 +81,8 @@ type TestResult struct {
 	BuildErrorSuspected bool   `json:"build_error_suspected"`
 	NewOutput           string `json:"new_output,omitempty"`
 	OldOutput           string `json:"old_output,omitempty"`
-	NewRaw              string `json:"-"` // see Report.NewRaw
-	OldRaw              string `json:"-"`
+	NewExecution        string `json:"-"`
+	OldExecution        string `json:"-"`
 }
 
 // Options configure one run. Test is run with `sh -c` at the repository root.
@@ -210,7 +208,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 
 func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, report Report) (Report, error) {
 	newRun, newErr := runTest(ctx, r.root, opts.Test, opts)
-	report.NewOutput, report.NewRaw = newRun.shown, newRun.rawTail()
+	report.NewOutput = newRun.shown
+	report.Executions = observedTests(newRun, testRun{}, opts.Session.Mask)
 	if newErr != nil {
 		if interruptedRun(newErr) {
 			report.Reason = "new_run_interrupted"
@@ -223,7 +222,8 @@ func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, repor
 	var oldErr error
 	if err := onBase(ctx, r, mergeBase, report.RevertedFiles, func() {
 		oldRun, oldErr = runTest(ctx, r.root, opts.Test, opts)
-		report.OldOutput, report.OldRaw = oldRun.shown, oldRun.rawTail()
+		report.OldOutput = oldRun.shown
+		report.Executions = observedTests(newRun, oldRun, opts.Session.Mask)
 	}); err != nil {
 		return report, err
 	}
@@ -246,9 +246,11 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 	report.Tests = results
 	var candidates []int
 	for i, name := range names {
-		results[i].Name = name
+		results[i] = TestResult{Name: name, NewExecution: ExecutionUnknown, OldExecution: ExecutionUnknown}
+	}
+	for i, name := range names {
 		run, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts)
-		results[i].NewOutput, results[i].NewRaw = run.shown, run.rawTail()
+		results[i].NewOutput, results[i].NewExecution = run.shown, executionObserved(run.rawTail(), name)
 		if interruptedRun(err) {
 			results[i].Outcome, results[i].Reason = OutcomeInconclusive, "new_run_interrupted"
 			return report, err
@@ -257,7 +259,7 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 		case err != nil:
 			results[i].Outcome = OutcomeFailsOnNew
 		case !strings.Contains(run.raw, name):
-			results[i].Outcome = OutcomeNotRun
+			results[i].Outcome, results[i].NewExecution = OutcomeNotRun, ExecutionNotObserved
 		default:
 			candidates = append(candidates, i)
 		}
@@ -270,7 +272,7 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 					return
 				}
 				run, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, names[i]), opts)
-				results[i].OldOutput, results[i].OldRaw = run.shown, run.rawTail()
+				results[i].OldOutput, results[i].OldExecution = run.shown, executionObserved(run.rawTail(), names[i])
 				if interruptedRun(err) {
 					results[i].Outcome, results[i].Reason = OutcomeInconclusive, "old_run_interrupted"
 					interrupted = err
@@ -626,8 +628,14 @@ func writeSynced(path string, content []byte) error {
 // a hidden word could change that; only shown may be printed or saved.
 type testRun struct{ raw, shown string }
 
+// rawTail starts at a whole line, so the rest of a cut line is not read as a
+// test name.
 func (t testRun) rawTail() string {
-	return t.raw[max(0, len(t.raw)-tailBytes):]
+	if len(t.raw) <= tailBytes {
+		return t.raw
+	}
+	_, lines, _ := strings.Cut(t.raw[len(t.raw)-tailBytes:], "\n")
+	return lines
 }
 
 // runTest runs the command in its own process group, so a timeout or cancel

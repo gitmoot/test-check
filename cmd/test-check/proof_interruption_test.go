@@ -23,7 +23,7 @@ func TestRunnerDeadlinesNeverProveRegression(t *testing.T) {
 				args := []string{"prove", "--dir", dir, "--base", "main", "--json", "--timeout", "1s", "--test", "sh value_test.sh"}
 				if mode == "each" {
 					args[len(args)-1] = "sh value_test.sh # {name}"
-					args = append(args, "--each", "TestValue")
+					args = append(args, "--each", "TestValue,TestNotReached")
 				}
 				if mode == "pieces" {
 					args = append(args, "--pieces")
@@ -55,9 +55,21 @@ func TestRunnerDeadlinesNeverProveRegression(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var receipt struct{ Outcome string }
+				var receipt struct {
+					Outcome string
+					Tests   []struct {
+						Name         string
+						NewExecution string `json:"new_execution"`
+						OldExecution string `json:"old_execution"`
+					}
+				}
 				if err := json.Unmarshal(raw, &receipt); err != nil || receipt.Outcome != "error" {
 					t.Fatalf("timeout receipt: %s %v", raw, err)
+				}
+				for _, child := range receipt.Tests {
+					if child.Name == "" || child.NewExecution == "" || child.OldExecution == "" {
+						t.Fatalf("timeout receipt leaves a test open: %+v", child)
+					}
 				}
 				content, err := os.ReadFile(filepath.Join(dir, "value.go"))
 				if err != nil || string(content) != "new\n" {

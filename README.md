@@ -59,7 +59,7 @@ Treat the list as advice. On 20 past PRs that reviewers approved without test fi
 
 Test files and fixtures keep their new versions for both runs. The reverted files are saved under the git dir before anything changes. An interrupted or crashed run is recovered with `test-check prove --restore`, and a new run refuses to start until then.
 
-The tests do not get environment variables that look like secrets (names with `PASS`, `SECRET`, `TOKEN`, `KEY` and the like, and URLs with a password in them). Their names are printed on stderr and in `hidden_env`; if a test needs one, pass `--env NAME[,NAME]`. Their values, and text that looks like a credential, are replaced by `***` in the output and the receipt. This prevents accidents; it does not stop a test from reading secret files, and a secret in an unusual form can stay visible.
+The tests do not get environment variables that look like secrets (names with a word like `PASSWORD`, `SECRET`, `TOKEN` or `KEY`, and logins such as `scheme://user:password@host` or `user:password@host:port`). Their names are printed on stderr and in `hidden_env`; if a test needs one, pass `--env NAME[,NAME]`. Their values, and text that looks like a credential, are replaced by `***` in the output and the receipt. This prevents accidents; it does not stop a test from reading secret files, and a secret in an unusual form can stay visible.
 
 Only one prove run may use a checkout at a time: a lock under the git dir makes a second run, or `--restore`, refuse while the first is alive. A lock left by a dead process is taken over. A test that hangs on the old code until `--timeout` counts as red.
 
