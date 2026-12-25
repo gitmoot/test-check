@@ -1,7 +1,7 @@
 // Package receipt stores local evidence independently of prove's recovery state.
-// A receipt describes an invocation, not approval or a merge gate. Command and
-// runner output may contain secrets supplied by the user; files stay private and
-// local, with no claim that their contents have been redacted.
+// A receipt describes an invocation, not approval or a merge gate. The caller
+// hides secrets it recognizes in the command and output, but one it does not
+// know can remain: files stay private and local.
 package receipt
 
 import (

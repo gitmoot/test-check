@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/test-check/internal/check"
+	"github.com/gitmoot/test-check/internal/secret"
 	"github.com/gitmoot/test-check/internal/source"
 )
 
@@ -52,6 +53,9 @@ type Report struct {
 	Head            string `json:"head,omitempty"`
 	WorktreeDigest  string `json:"worktree_digest,omitempty"`
 	SnapshotWarning string `json:"snapshot_warning,omitempty"`
+	// HiddenEnv names the variables the tests did not get because they look
+	// like secrets.
+	HiddenEnv []string `json:"hidden_env,omitempty"`
 	// BuildErrorSuspected: the old-code run failed with what looks like a
 	// compile or import error, not a failing assertion. A test of a brand-new
 	// API always does this; it proves nothing about a regression.
@@ -60,6 +64,10 @@ type Report struct {
 	RevertedFiles       []string `json:"reverted_files"`
 	NewOutput           string   `json:"new_output,omitempty"`
 	OldOutput           string   `json:"old_output,omitempty"`
+	// NewRaw and OldRaw are the same tails before secrets were hidden. They
+	// only show which tests ran; never print or save them.
+	NewRaw string `json:"-"`
+	OldRaw string `json:"-"`
 	// Tests holds one result per test in per-test mode. The overall Outcome is
 	// proven only when every test is.
 	Tests []TestResult `json:"tests,omitempty"`
@@ -75,6 +83,8 @@ type TestResult struct {
 	BuildErrorSuspected bool   `json:"build_error_suspected"`
 	NewOutput           string `json:"new_output,omitempty"`
 	OldOutput           string `json:"old_output,omitempty"`
+	NewRaw              string `json:"-"` // see Report.NewRaw
+	OldRaw              string `json:"-"`
 }
 
 // Options configure one run. Test is run with `sh -c` at the repository root.
@@ -91,6 +101,8 @@ type Options struct {
 	// it at once; every piece must turn the test command red.
 	Pieces    bool
 	MaxPieces int
+	// Session is the environment the tests get and the secrets to hide.
+	Session secret.Session
 }
 
 var testSupport = regexp.MustCompile(`(^|/)(testdata|fixtures?|__snapshots__|__fixtures__)/`)
@@ -154,7 +166,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{Base: mergeBase}
+	report := Report{Base: mergeBase, HiddenEnv: opts.Session.Removed}
 	report.Head, report.WorktreeDigest, err = snapshotDigest(ctx, r, mergeBase, changed)
 	if err != nil {
 		report.SnapshotWarning = "working-tree snapshot unavailable: " + err.Error()
@@ -197,8 +209,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 }
 
 func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, report Report) (Report, error) {
-	newOut, newErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-	report.NewOutput = tail(newOut)
+	newRun, newErr := runTest(ctx, r.root, opts.Test, opts)
+	report.NewOutput, report.NewRaw = newRun.shown, newRun.rawTail()
 	if newErr != nil {
 		if interruptedRun(newErr) {
 			report.Reason = "new_run_interrupted"
@@ -207,11 +219,11 @@ func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, repor
 		report.Outcome = OutcomeFailsOnNew
 		return report, nil
 	}
-	var oldOut string
+	var oldRun testRun
 	var oldErr error
 	if err := onBase(ctx, r, mergeBase, report.RevertedFiles, func() {
-		oldOut, oldErr = runTest(ctx, r.root, opts.Test, opts.Timeout)
-		report.OldOutput = tail(oldOut)
+		oldRun, oldErr = runTest(ctx, r.root, opts.Test, opts)
+		report.OldOutput, report.OldRaw = oldRun.shown, oldRun.rawTail()
 	}); err != nil {
 		return report, err
 	}
@@ -223,7 +235,7 @@ func runWhole(ctx context.Context, r repo, mergeBase string, opts Options, repor
 		report.Outcome = OutcomeNotRedOnOld
 		return report, nil
 	}
-	report.Outcome, report.Reason, report.BuildErrorSuspected = oldFailure(oldOut, "")
+	report.Outcome, report.Reason, report.BuildErrorSuspected = oldFailure(oldRun.raw, "")
 	return report, nil
 }
 
@@ -235,8 +247,8 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 	var candidates []int
 	for i, name := range names {
 		results[i].Name = name
-		out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts.Timeout)
-		results[i].NewOutput = tail(out)
+		run, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, name), opts)
+		results[i].NewOutput, results[i].NewRaw = run.shown, run.rawTail()
 		if interruptedRun(err) {
 			results[i].Outcome, results[i].Reason = OutcomeInconclusive, "new_run_interrupted"
 			return report, err
@@ -244,7 +256,7 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 		switch {
 		case err != nil:
 			results[i].Outcome = OutcomeFailsOnNew
-		case !strings.Contains(out, name):
+		case !strings.Contains(run.raw, name):
 			results[i].Outcome = OutcomeNotRun
 		default:
 			candidates = append(candidates, i)
@@ -257,8 +269,8 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 				if ctx.Err() != nil {
 					return
 				}
-				out, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, names[i]), opts.Timeout)
-				results[i].OldOutput = tail(out)
+				run, err := runTest(ctx, r.root, strings.ReplaceAll(opts.Test, NamePlaceholder, names[i]), opts)
+				results[i].OldOutput, results[i].OldRaw = run.shown, run.rawTail()
 				if interruptedRun(err) {
 					results[i].Outcome, results[i].Reason = OutcomeInconclusive, "old_run_interrupted"
 					interrupted = err
@@ -268,7 +280,7 @@ func runEach(ctx context.Context, r repo, mergeBase string, opts Options, report
 					results[i].Outcome = OutcomeNotRedOnOld
 					continue
 				}
-				results[i].Outcome, results[i].Reason, results[i].BuildErrorSuspected = oldFailure(out, names[i])
+				results[i].Outcome, results[i].Reason, results[i].BuildErrorSuspected = oldFailure(run.raw, names[i])
 			}
 		}); err != nil {
 			return report, err
@@ -610,9 +622,18 @@ func writeSynced(path string, content []byte) error {
 	return file.Close()
 }
 
+// testRun is the output of one test command: raw decides the outcome, because
+// a hidden word could change that; only shown may be printed or saved.
+type testRun struct{ raw, shown string }
+
+func (t testRun) rawTail() string {
+	return t.raw[max(0, len(t.raw)-tailBytes):]
+}
+
 // runTest runs the command in its own process group, so a timeout or cancel
-// stops everything it started, and returns combined output.
-func runTest(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
+// stops everything it started, and returns its combined output.
+func runTest(ctx context.Context, root, command string, opts Options) (testRun, error) {
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
@@ -620,17 +641,20 @@ func runTest(ctx context.Context, root, command string, timeout time.Duration) (
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "sh", "-c", command)
 	cmd.Dir = root
+	cmd.Env = opts.Session.Env
 	setProcessGroup(cmd)
 	// A grandchild holding the output pipe must not block the return.
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
+	run := testRun{raw: string(out)}
+	run.shown = opts.Session.Mask.Tail(run.raw, tailBytes)
 	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-		return string(out), fmt.Errorf("test command timed out after %s: %w", timeout, context.DeadlineExceeded)
+		return run, fmt.Errorf("test command timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	if ctx.Err() != nil {
-		return string(out), ctx.Err()
+		return run, ctx.Err()
 	}
-	return string(out), err
+	return run, err
 }
 
 func interruptedRun(err error) bool {
@@ -653,13 +677,6 @@ func oldFailure(out, name string) (outcome, reason string, buildFailed bool) {
 		return OutcomeInconclusive, "old_test_not_observed", false
 	}
 	return OutcomeProven, "", false
-}
-
-func tail(out string) string {
-	if len(out) <= tailBytes {
-		return out
-	}
-	return "..." + strings.ToValidUTF8(out[len(out)-tailBytes:], "")
 }
 
 // errStashTaken: another run's stash exists; it must not be restored or

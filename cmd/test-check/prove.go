@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/test-check/internal/prove"
+	"github.com/gitmoot/test-check/internal/secret"
 )
 
 const exitNotProven = 4
@@ -30,6 +31,16 @@ var proveMessages = map[string]string{
 	prove.OutcomeNotRun:         "A test never appeared in the command's output on the new code, so the command probably did not run it. Use a verbose runner (go test -v, pytest -v) and check the name.",
 }
 
+func splitList(list string) []string {
+	var names []string
+	for _, name := range strings.Split(list, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func runProve(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("test-check prove", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -38,6 +49,7 @@ func runProve(args []string, stdout, stderr io.Writer) int {
 	test := fs.String("test", "", "test command, run with sh -c at the repository root; with {name}, each test is proven on its own")
 	each := fs.String("each", "", "comma-separated test names for {name} (default: the Go/Python tests the change adds or edits)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "limit for each test run")
+	keepEnv := fs.String("env", "", "comma-separated names of variables the tests need although they look like secrets")
 	restore := fs.Bool("restore", false, "restore files a crashed prove run left reverted")
 	pieces := fs.Bool("pieces", false, "undo each changed piece of code on its own; every piece must turn the tests red")
 	maxPieces := fs.Int("max-pieces", prove.DefaultMaxPieces, "refuse piece mode above this many pieces")
@@ -76,26 +88,25 @@ func runProve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "restored")
 		return 0
 	}
-	var names []string
-	for _, name := range strings.Split(*each, ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			names = append(names, name)
-		}
-	}
+	names := splitList(*each)
 	if len(names) > 0 && !strings.Contains(*test, prove.NamePlaceholder) {
 		fmt.Fprintln(stderr, "test-check prove: --each needs {name} in --test")
 		return exitUsage
 	}
+	session := secret.Split(os.Environ(), splitList(*keepEnv), *test)
 	commandArgs := make([]string, len(args))
 	for i, arg := range args {
-		commandArgs[i] = strconv.Quote(arg)
+		commandArgs[i] = strconv.Quote(session.Mask.Text(arg))
 	}
 	rec := startReceipt("prove", *dir, *base, "test-check prove "+strings.Join(commandArgs, " "), true)
-	report, err := prove.Run(ctx, prove.Options{Dir: *dir, Base: *base, Test: *test, Each: names, Timeout: *timeout, Pieces: *pieces, MaxPieces: *maxPieces})
+	report, err := prove.Run(ctx, prove.Options{Dir: *dir, Base: *base, Test: *test, Each: names, Timeout: *timeout, Pieces: *pieces, MaxPieces: *maxPieces, Session: session})
 	if err != nil {
 		report.Outcome = "error"
 	}
-	fields := rec.proof(report, *test, err, stderr)
+	if len(report.HiddenEnv) > 0 {
+		fmt.Fprintf(stderr, "test-check prove: not passed to the tests, because they look like secrets: %s. If a test needs one: --env NAME\n", strings.Join(report.HiddenEnv, ", "))
+	}
+	fields := rec.proof(report, *test, session.Mask, err, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "test-check prove: %v\n", err)
 		if *asJSON {

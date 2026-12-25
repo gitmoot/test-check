@@ -41,6 +41,15 @@ type PieceResult struct {
 	Snippet             string `json:"snippet"`
 }
 
+func pieceResult(pc piece, opts Options) PieceResult {
+	// Hide before cutting, so no half of a secret is left.
+	snippet := opts.Session.Mask.Text(pc.snippet)
+	if len(snippet) > 120 {
+		snippet = strings.ToValidUTF8(snippet[:120], "")
+	}
+	return PieceResult{File: pc.file, Line: pc.line, Lines: pc.lines, Snippet: snippet}
+}
+
 // piece is one hunk of a code file: undoing it means writing revert.
 type piece struct {
 	file    string
@@ -185,9 +194,6 @@ func fileHunks(current, diff string) ([]piece, error) {
 		reverted = append(reverted, lines[:at]...)
 		reverted = append(reverted, oldLines...)
 		reverted = append(reverted, lines[at+newCount:]...)
-		if len(snippet) > 120 {
-			snippet = strings.ToValidUTF8(snippet[:120], "")
-		}
 		pieces = append(pieces, piece{line: newStart, lines: newCount, snippet: snippet, revert: []byte(strings.Join(reverted, ""))})
 	}
 	return pieces, nil
@@ -226,7 +232,7 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 	if len(pieces) > limit {
 		report.Outcome = OutcomeTooManyPieces
 		for _, pc := range pieces {
-			report.Pieces = append(report.Pieces, PieceResult{File: pc.file, Line: pc.line, Lines: pc.lines, Snippet: pc.snippet})
+			report.Pieces = append(report.Pieces, pieceResult(pc, opts))
 		}
 		return report, nil
 	}
@@ -234,8 +240,8 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 		report.Outcome = OutcomeNoCodeChanged
 		return report, nil
 	}
-	newOut, newErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-	report.NewOutput = tail(newOut)
+	newRun, newErr := runTest(ctx, r.root, opts.Test, opts)
+	report.NewOutput, report.NewRaw = newRun.shown, newRun.rawTail()
 	if interruptedRun(newErr) {
 		report.Reason = "new_run_interrupted"
 		return report, newErr
@@ -246,7 +252,7 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 	}
 	report.Outcome = OutcomeProven
 	for _, pc := range pieces {
-		res := PieceResult{File: pc.file, Line: pc.line, Lines: pc.lines, Snippet: pc.snippet}
+		res := pieceResult(pc, opts)
 		if err := applyPiece(r, pc); err != nil {
 			if errors.Is(err, errStashTaken) {
 				return report, err
@@ -256,8 +262,8 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 			}
 			return report, fmt.Errorf("undo piece %s:%d failed (files restored): %w", pc.file, pc.line, err)
 		}
-		out, testErr := runTest(ctx, r.root, opts.Test, opts.Timeout)
-		res.OldOutput = tail(out)
+		run, testErr := runTest(ctx, r.root, opts.Test, opts)
+		res.OldOutput = run.shown
 		if interruptedRun(testErr) {
 			res.Outcome, res.Reason = OutcomeInconclusive, "old_run_interrupted"
 		}
@@ -275,7 +281,7 @@ func runPieces(ctx context.Context, r repo, mergeBase string, opts Options, repo
 				report.Outcome = OutcomePieceNotTested
 			}
 		} else {
-			res.Outcome, res.Reason, res.BuildErrorSuspected = oldFailure(out, "")
+			res.Outcome, res.Reason, res.BuildErrorSuspected = oldFailure(run.raw, "")
 			if res.Outcome == OutcomeProven {
 				res.Outcome = PieceGuarded
 			} else {
